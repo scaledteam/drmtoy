@@ -185,8 +185,8 @@ uint32_t prepareImage(const int fd, int cursor) {
 //static int width = 1280, height = 720;
 int main(int argc, const char *argv[]) {
 
-	//const char *card = (argc > 2) ? argv[2] : "/dev/dri/card0";
-	const char *card = "/dev/dri/card0";
+	const char *card = (argc > 1) ? argv[1] : "/dev/dri/card0";
+	//const char *card = "/dev/dri/card0";
 	
 	int cursor = 0;
 	int width = 1280;
@@ -323,9 +323,11 @@ int main(int argc, const char *argv[]) {
 	}
 	drmSetClientCap(drmfd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
 	
-	const int available = drmAvailable();
-	if (!available)
+	/*const int available = drmAvailable();
+	if (!available) {
+		MSG("Unawailable");
 		return 0;
+	}*/
 	
 	
 	// Find DRM video source
