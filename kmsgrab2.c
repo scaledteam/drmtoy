@@ -79,6 +79,25 @@ static EGLImageKHR create_image(unsigned w, unsigned h, uint32_t fmt,
 	return eglCreateImage(edisp, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, 0, a);
 }
 
+/* Lock the window to a fixed size: min == max in WM_NORMAL_HINTS, plus
+ * Motif hints allowing move but not resize (honored by mutter/metacity/xfwm). */
+static void lock_size(int w, int h) {
+	XSizeHints *sh = XAllocSizeHints();
+	if (sh) {
+		sh->flags = PSize | PMinSize | PMaxSize;
+		sh->min_width = sh->max_width = w;
+		sh->min_height = sh->max_height = h;
+		XSetWMNormalHints(xdisp, win, sh);
+		XFree(sh);
+	}
+	Atom mh_atom = XInternAtom(xdisp, "_MOTIF_WM_HINTS", False);
+	if (mh_atom != None) {
+		unsigned long mh[5] = { 1, 1, 0, 0, 0 }; /* flags=functions, functions=move-only */
+		XChangeProperty(xdisp, win, mh_atom, mh_atom, 32, PropModeReplace,
+			(unsigned char *)mh, 5);
+	}
+}
+
 /* Resize the window to the frame's aspect ratio, fitted inside the -w x -h
  * bounds (the largest such rectangle; it touches one of the bounds). */
 static void fit_window(unsigned fw, unsigned fh) {
@@ -96,8 +115,10 @@ static void fit_window(unsigned fw, unsigned fh) {
 		nw = 1;
 	if (nh < 1)
 		nh = 1;
-	if (nw != width || nh != height)
+	if (nw != width || nh != height) {
 		XResizeWindow(xdisp, win, nw, nh);
+		lock_size(nw, nh); /* keep the new size locked too */
+	}
 }
 
 /* Grab the CRTC's current scanout buffer and show it. */
@@ -280,6 +301,7 @@ int main(int argc, char **argv) {
 		0, 0, width, height, 0, vinfo->depth, InputOutput,
 		vinfo->visual, CWEventMask | CWColormap, &wa);
 	XStoreName(xdisp, win, "kmsgrab");
+	lock_size(width, height); /* non-resizable from the start */
 	XMapWindow(xdisp, win);
 
 	static const EGLint ctx_attr[] = {
