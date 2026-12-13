@@ -128,7 +128,14 @@ static void update_frame(int fd, uint32_t crtc_id) {
 	unsigned w = fb->width, h = fb->height;
 	uint32_t fmt = fb->pixel_format;
 
-	fit_window(w, h); /* match the window to the frame's aspect ratio */
+	/* Resize the window only when the frame resolution changes, not every
+	 * frame. */
+	static unsigned last_fw, last_fh;
+	if (w != last_fw || h != last_fh) {
+		last_fw = w;
+		last_fh = h;
+		fit_window(w, h); /* match the window to the frame's aspect ratio */
+	}
 
 	EGLImageKHR img = NULL;
 	if (nplanes > 0)
