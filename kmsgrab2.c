@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <EGL/egl.h>
@@ -14,9 +15,11 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <poll.h>
 
 #include <X11/Xatom.h>
-#include <string.h>
 
 
 #define MSG(fmt, ...) printf(fmt "\n", ##__VA_ARGS__)
@@ -36,14 +39,6 @@ create_dmabuf_egl_image(EGLDisplay egl_display, unsigned int width,
 {
 	EGLAttrib attribs[47];
 	int atti = 0;
-
-	/* This requires the Mesa commit in
-	 * Mesa 10.3 (08264e5dad4df448e7718e782ad9077902089a07) or
-	 * Mesa 10.2.7 (55d28925e6109a4afd61f109e845a8a51bd17652).
-	 * Otherwise Mesa closes the fd behind our back and re-importing
-	 * will fail.
-	 * https://bugs.freedesktop.org/show_bug.cgi?id=76188
-	 * */
 
 	attribs[atti++] = EGL_WIDTH;
 	attribs[atti++] = width;
@@ -112,7 +107,6 @@ create_dmabuf_egl_image(EGLDisplay egl_display, unsigned int width,
 		}
 	}
 
-
 	attribs[atti++] = EGL_NONE;
 
 	return eglCreateImage(egl_display, EGL_NO_CONTEXT,
@@ -120,101 +114,181 @@ create_dmabuf_egl_image(EGLDisplay egl_display, unsigned int width,
 }
 
 
-typedef struct {
-	int width, height;
-	uint32_t fourcc;
-	int fd, offset, pitch;
-} DmaBuf;
+/* ------------------------------------------------------------------------
+ * Frame capture mechanism (borrowed from drm_monitor / obs-vkcapture's
+ * vkcapture-kmsgrab.c): instead of scanning planes for a framebuffer on
+ * every frame, we ask the kernel to notify us via CRTC sequence events
+ * exactly when a CRTC flips to a new scanout buffer. On each event we read
+ * the CRTC's current framebuffer directly (drmModeGetCrtc -> buffer_id),
+ * prime its handles into dma-buf fds and re-import them as an EGL image.
+ * ------------------------------------------------------------------------ */
 
-uint32_t lastGoodPlane = 0;
+struct crtc {
+	uint32_t id;
+	uint64_t seq;
+	uint64_t ns;
+	uint32_t last_fb; /* for the polling fallback */
+};
 
-int handle_id = 0;
-uint32_t prepareImage(const int fd, int cursor) {
-	
-	drmModePlaneResPtr planes = drmModeGetPlaneResources(fd);
-	
-	// Check the first plane (or last good)
-	drmModePlanePtr plane = drmModeGetPlane(fd, planes->planes[lastGoodPlane]);
-	uint32_t fb_id = plane->fb_id;
-	drmModeFreePlane(plane);
-	
-	// Find a good plane
-	if (fb_id == 0) {
-		for (uint32_t i = 0; i < planes->count_planes; ++i) {
-			drmModePlanePtr plane = drmModeGetPlane(fd, planes->planes[i]);
-			
-			if (plane->fb_id != 0) {
-				drmModeFB2Ptr fb = drmModeGetFB2(fd, plane->fb_id);
-				if (fb == NULL) {
-					//ctx->lastGoodPlane = 0;
-					continue;
-				}
-				if (fb->handles[handle_id]) {
-					// most likely cursor	
-					//MSG("%d\t%d\n", fb->width, fb->height);
-					if (cursor) {
-						if (fb->width != 256 && fb->height != 256)
-							continue;
-					}
-					else {
-						if (fb->width == 256 && fb->height == 256)
-							continue;
-					}
-				}
-				drmModeFreeFB2(fb);
-				
-				lastGoodPlane = i;
-				fb_id = plane->fb_id;
-				//MSG("%d, %#x", i, fb_id);
-				
-				drmModeFreePlane(plane);
-				break;
-			}
-			else {
-				drmModeFreePlane(plane);
-			}
-		}
+static EGLDisplay g_edisp = EGL_NO_DISPLAY;
+static EGLImageKHR g_eimg = EGL_NO_IMAGE;
+static GLuint g_tex = 1;
+static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC g_gl_image_target = NULL;
+
+static int monitor_crtc(int fd, struct crtc *crtc) {
+	uint32_t queue_flags = DRM_CRTC_SEQUENCE_RELATIVE |
+		DRM_CRTC_SEQUENCE_NEXT_ON_MISS;
+	int ret = drmCrtcQueueSequence(fd, crtc->id, queue_flags,
+		1, NULL, (uint64_t)crtc);
+	if (ret != 0 && errno != EINVAL) {
+		perror("drmCrtcQueueSequence");
+		return ret;
 	}
-	
-	drmModeFreePlaneResources(planes);
-	
-	//MSG("%#x", fb_id);
-	return fb_id;
+	if (ret != 0)
+		MSG("drmCrtcQueueSequence: CRTC %u does not support "
+		    "sequence events (EINVAL), using polling fallback",
+		    crtc->id);
+	return 0;
 }
 
-//static int width = 1280, height = 720;
+/* Import the CRTC's current framebuffer as a new EGL image and bind it. */
+static int update_frame(int fd, struct crtc *crtc) {
+	drmModeCrtcPtr crtc_my = drmModeGetCrtc(fd, crtc->id);
+	if (!crtc_my)
+		return 0;
+	uint32_t fb_id = crtc_my->buffer_id;
+	drmModeFreeCrtc(crtc_my);
+	if (fb_id == 0)
+		return 0; /* CRTC is off */
+	crtc->last_fb = fb_id;
+
+	drmModeFB2Ptr fb = drmModeGetFB2(fd, fb_id);
+	if (!fb) {
+		MSG("Cannot get fb %u of CRTC %u", fb_id, crtc->id);
+		return 0;
+	}
+
+	int dma_buf_fd[4] = {-1, -1, -1, -1};
+	int nplanes = 0;
+	for (int i = 0; i < 4; i++) {
+		if (fb->handles[i] == 0)
+			break;
+		nplanes = i + 1;
+		if (drmPrimeHandleToFD(fd, fb->handles[i],
+				       O_RDONLY | O_CLOEXEC,
+				       &dma_buf_fd[i])) {
+			MSG("Cannot prime handle %u of fb %u",
+			    fb->handles[i], fb_id);
+			nplanes = i;
+			break;
+		}
+	}
+
+	uint64_t modifiers[4] = {0};
+	const uint64_t *mods = NULL;
+	if (nplanes > 0 && (fb->flags & DRM_MODE_FB_MODIFIERS)) {
+		for (int i = 0; i < nplanes; i++)
+			modifiers[i] = fb->modifier;
+		mods = modifiers;
+	}
+
+	EGLImageKHR eimg = NULL;
+	if (nplanes > 0) {
+		eimg = create_dmabuf_egl_image(g_edisp, fb->width,
+					       fb->height, fb->pixel_format,
+					       nplanes, dma_buf_fd,
+					       fb->pitches, fb->offsets,
+					       mods);
+	}
+
+	uint32_t fb_w = fb->width, fb_h = fb->height;
+	uint32_t fmt = fb->pixel_format;
+
+	drmModeFreeFB2(fb);
+	for (int i = 0; i < 4; i++)
+		if (dma_buf_fd[i] >= 0)
+			close(dma_buf_fd[i]);
+
+	if (!eimg) {
+		EGLint err = eglGetError();
+		MSG("Cannot import fb %u (%ux%u fmt=%#x planes=%d) as EGL "
+		    "image, EGL error %#x. Run with sudo or: "
+		    "setcap cap_sys_admin+ep", fb_id, fb_w, fb_h,
+		    fmt, nplanes, (unsigned)err);
+		return 0;
+	}
+
+	if (g_eimg != EGL_NO_IMAGE)
+		eglDestroyImage(g_edisp, g_eimg);
+	g_eimg = eimg;
+
+	glBindTexture(GL_TEXTURE_2D, g_tex);
+	g_gl_image_target(GL_TEXTURE_2D, g_eimg);
+	/* The imported image has no mipmaps: without this the texture is
+	 * "incomplete" (default MIN_FILTER is NEAREST_MIPMAP_LINEAR) and
+	 * samples as black. */
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+
+	static int first_frame = 1;
+	if (first_frame) {
+		first_frame = 0;
+		MSG("Showing fb %u: %ux%u fmt=%#x planes=%d", fb_id,
+		    fb_w, fb_h, fmt, nplanes);
+	}
+	return 1;
+}
+
+/* Polling fallback: re-check CRTCs for a changed scanout buffer. */
+static void check_crtcs(int fd, struct crtc *crtcs, size_t crtcs_len) {
+	for (size_t i = 0; i < crtcs_len; i++) {
+		drmModeCrtcPtr c = drmModeGetCrtc(fd, crtcs[i].id);
+		if (!c)
+			continue;
+		uint32_t fb_id = c->buffer_id;
+		drmModeFreeCrtc(c);
+		if (fb_id != 0 && fb_id != crtcs[i].last_fb)
+			update_frame(fd, &crtcs[i]);
+	}
+}
+
+static void handle_sequence(int fd, uint64_t seq, uint64_t ns, uint64_t data) {
+	struct crtc *crtc = (struct crtc *)data;
+	crtc->seq = seq;
+	crtc->ns = ns;
+
+	update_frame(fd, crtc);
+
+	monitor_crtc(fd, crtc);
+}
+
 int main(int argc, const char *argv[]) {
 
-	const char *card = (argc > 1) ? argv[1] : "/dev/dri/card0";
-	//const char *card = "/dev/dri/card0";
-	
-	int cursor = 0;
+	const char *card = (argc > 1 && argv[1][0] == '/') ? argv[1] : "/dev/dri/card0";
+
 	int width = 1280;
 	int height = 720;
 	int fullscreen = 0;
-	//const char *window_name = (argc > 3) ? argv[3] : "kmsgrab";
-	
-	if (argc == 2) {
-		sscanf (argv[1], "%i", &width);
-		if (width == -1)
+
+	if (argc >= 2) {
+		sscanf(argv[argc - 1], "%i", &width);
+		if (width == -1) {
 			fullscreen = 1;
-		width = 1280;
+			width = 1280;
+		}
 	}
-	
-	if (argc > 2) {
-		sscanf (argv[1], "%i", &width);
-		sscanf (argv[2], "%i", &height);
+	if (argc >= 3 && argv[argc - 2][0] != '/') {
+		sscanf(argv[argc - 2], "%i", &width);
+		sscanf(argv[argc - 1], "%i", &height);
 	}
 
-
-	
 	// render all
 	Display *xdisp;
 	ASSERT(xdisp = XOpenDisplay(NULL));
 	eglBindAPI(EGL_OPENGL_API);
 	EGLDisplay edisp = eglGetDisplay(xdisp);
 	EGLint ver_min, ver_maj;
-	eglInitialize(edisp, &ver_maj, &ver_min);\
+	eglInitialize(edisp, &ver_maj, &ver_min);
 
 	static const EGLint econfattrs[] = {
 		EGL_BUFFER_SIZE, 32,
@@ -258,8 +332,8 @@ int main(int argc, const char *argv[]) {
 		CWBorderPixel | CWBitGravity | CWEventMask | CWColormap,
 		&winattrs);
 	ASSERT(xwin);
-	
-	
+
+
 	// class window
 	XClassHint* class_hints = XAllocClassHint();
 	class_hints->res_name = (char*)malloc(sizeof(char)*8);
@@ -268,7 +342,7 @@ int main(int argc, const char *argv[]) {
 	strcpy(class_hints->res_class, "kmsgrab");
 	XSetClassHint(xdisp, xwin, class_hints);
 
-	
+
 	if (fullscreen) {
 		Atom wm_state   = XInternAtom (xdisp, "_NET_WM_STATE", true );
 		Atom wm_fullscreen = XInternAtom (xdisp, "_NET_WM_STATE_FULLSCREEN", true );
@@ -297,137 +371,14 @@ int main(int argc, const char *argv[]) {
 
 	ASSERT(eglMakeCurrent(edisp, esurf,
 		esurf, ectx));
-	// Set half framerate
-	//eglSwapInterval(edisp, 2);
 
-	//MSG("%s", glGetString(GL_EXTENSIONS));
+	g_edisp = edisp;
 
-	// FIXME check for EGL_EXT_image_dma_buf_import
-	/*EGLAttrib eimg_attrs[] = {
-		EGL_WIDTH, img.width,
-		EGL_HEIGHT, img.height,
-		EGL_LINUX_DRM_FOURCC_EXT, img.fourcc,
-		EGL_DMA_BUF_PLANE0_FD_EXT, img.fd,
-		EGL_DMA_BUF_PLANE0_OFFSET_EXT, img.offset,
-		EGL_DMA_BUF_PLANE0_PITCH_EXT, img.pitch,
-		EGL_NONE
-	};
-	EGLImage eimg = eglCreateImage(edisp, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, 0, eimg_attrs);*/
-	
-
-	MSG("Opening card %s", card);
-	const int drmfd = open(card, O_RDONLY);
-	if (drmfd < 0) {
-		perror("Cannot open card");
-		return 1;
-	}
-	drmSetClientCap(drmfd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
-	
-	/*const int available = drmAvailable();
-	if (!available) {
-		MSG("Unawailable");
-		return 0;
-	}*/
-	
-	
-	// Find DRM video source
-	uint32_t fb_id = prepareImage(drmfd, cursor);
-
-	if (fb_id == 0) {
-		MSG("Not found fb_id");
-		return 1;
-	}
-	int dma_buf_fd[4] = {-1, -1, -1, -1};
-	drmModeFB2Ptr fb = drmModeGetFB2(drmfd, fb_id);
-	if (!fb->handles[handle_id]) {
-		MSG("Not permitted to get fb handles. Run either with sudo, or setcap cap_sys_admin+ep %s", argv[0]);
-		
-		//if (dma_buf_fd >= 0)
-		//	close(dma_buf_fd);
-		if (fb)
-			drmModeFreeFB2(fb);
-		close(drmfd);
-		return 0;
-	}
-
-
-	//drmPrimeHandleToFD(drmfd, fb->handles[0], O_RDONLY, (dma_buf_fd + 0));
-
-
-	/*drmPrimeHandleToFD(drmfd, fb->handles[0], 0, (dma_buf_fd + 0));
-	drmPrimeHandleToFD(drmfd, fb->handles[1], 0, (dma_buf_fd + 1));
-	drmPrimeHandleToFD(drmfd, fb->handles[2], 0, (dma_buf_fd + 2));
-	drmPrimeHandleToFD(drmfd, fb->handles[3], 0, (dma_buf_fd + 3));*/
-
-	int nplanes = 0;
-	for (int i = 0; i < 4; i++) {
-		if (fb->handles[i] == 0) {
-			nplanes = i;
-			break;
-		}
-		drmPrimeHandleToFD(drmfd, fb->handles[i], O_RDONLY, (dma_buf_fd + i));
-	}
-	MSG("Number of planes: %d", nplanes);
-	
-	PFNEGLQUERYDMABUFMODIFIERSEXTPROC eglQueryDmaBufModifiersEXT =
-		(PFNEGLQUERYDMABUFMODIFIERSEXTPROC)eglGetProcAddress("eglQueryDmaBufModifiersEXT");
-	
-	
-	EGLint max_modifiers;
-	if (!eglQueryDmaBufModifiersEXT(edisp, fb->pixel_format, 0, NULL,
-					     NULL, &max_modifiers)) {
-		MSG("Cannot query the number of modifiers");
-		return false;
-	}
-	EGLuint64KHR *modifier_list =
-		malloc(max_modifiers * sizeof(EGLuint64KHR));
-	EGLBoolean *external_only = NULL;
-	if (!modifier_list) {
-		MSG("Unable to allocate memory");
-		return false;
-	}
-	if (!eglQueryDmaBufModifiersEXT(edisp, fb->pixel_format,
-					     max_modifiers, modifier_list,
-					     external_only, &max_modifiers)) {
-		MSG("Cannot query a list of modifiers:");
-		free(modifier_list);
-		return false;
-	}
-	//modifier_list[0] = fb->modifier;
-	
-	if (fb->flags & DRM_MODE_FB_MODIFIERS) {
-		MSG("Modifiers supposed to work");
-		MSG("FB Modifier: %ld", fb->modifier);
-	}
-	
-	for (int i = 0; i < max_modifiers; i++)
-		MSG("Query Modifier %d = %ld", i, modifier_list[i]);
-	
-	for (int i = 0; i < max_modifiers; i++)
-		modifier_list[i] = fb->modifier;
-	
-	
-	// *modifiers = modifier_list;
-	// *n_modifiers = (EGLuint64KHR)max_modifiers;
-	
-
-	EGLImage eimg = create_dmabuf_egl_image(edisp, fb->width, fb->height,
-					    fb->pixel_format, nplanes, dma_buf_fd, fb->pitches,
-					    fb->offsets, modifier_list);
-	ASSERT(eimg);
-	
-	
 	// FIXME check for GL_OES_EGL_image (or alternatives)
-	GLuint tex = 1;
-	//glGenTextures(1, &tex);
-	glBindTexture(GL_TEXTURE_2D, tex);
-	PFNGLEGLIMAGETARGETTEXTURE2DOESPROC glEGLImageTargetTexture2DOES =
+	glBindTexture(GL_TEXTURE_2D, g_tex);
+	g_gl_image_target =
 		(PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)eglGetProcAddress("glEGLImageTargetTexture2DOES");
-	ASSERT(glEGLImageTargetTexture2DOES);
-	glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, eimg);
-	ASSERT(glGetError() == 0);
-	//glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	ASSERT(g_gl_image_target);
 
 	const char *fragment =
 		"#version 130\n"
@@ -442,6 +393,54 @@ int main(int argc, const char *argv[]) {
 	int prog = ((PFNGLCREATESHADERPROGRAMVPROC)(eglGetProcAddress("glCreateShaderProgramv")))(GL_FRAGMENT_SHADER, 1, &fragment);
 	glUseProgram(prog);
 	glUniform1i(glGetUniformLocation(prog, "tex"), 0);
+
+
+	MSG("Opening card %s", card);
+	const int drmfd = open(card, O_RDONLY | O_CLOEXEC);
+	if (drmfd < 0) {
+		perror("Cannot open card");
+		return 1;
+	}
+	drmSetClientCap(drmfd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
+
+	// Subscribe to scanout flips on every CRTC (drm_monitor mechanism)
+	struct crtc crtcs[64] = {{0}};
+	size_t crtcs_len = 0;
+
+	drmModeResPtr res = drmModeGetResources(drmfd);
+	if (!res) {
+		perror("drmModeGetResources");
+		close(drmfd);
+		return 1;
+	}
+	if (res->count_crtcs > (int)(sizeof(crtcs) / sizeof(crtcs[0])))
+		res->count_crtcs = (int)(sizeof(crtcs) / sizeof(crtcs[0]));
+
+	for (int i = 0; i < res->count_crtcs; i++) {
+		struct crtc *crtc = &crtcs[i];
+		crtc->id = res->crtcs[i];
+
+		int ret = drmCrtcGetSequence(drmfd, crtc->id, &crtc->seq, &crtc->ns);
+		if (ret != 0 && errno != EINVAL) {
+			// EINVAL can happen if the CRTC is disabled
+			perror("drmCrtcGetSequence");
+			drmModeFreeResources(res);
+			close(drmfd);
+			return 1;
+		}
+
+		if (monitor_crtc(drmfd, crtc) != 0) {
+			drmModeFreeResources(res);
+			close(drmfd);
+			return 1;
+		}
+		crtcs_len++;
+	}
+	drmModeFreeResources(res);
+
+	// Show the current scanout right away, before the first flip event
+	for (size_t i = 0; i < crtcs_len; i++)
+		update_frame(drmfd, &crtcs[i]);
 
 	for (;;) {
 		while (XPending(xdisp)) {
@@ -460,7 +459,6 @@ int main(int argc, const char *argv[]) {
 						case XK_Escape:
 						case XK_q:
 							goto exit;
-							break;
 					}
 					break;
 
@@ -468,69 +466,63 @@ int main(int argc, const char *argv[]) {
 				case DestroyNotify:
 				case UnmapNotify:
 					goto exit;
-					break;
 			}
 		}
 
-		{
+		// Wait for a DRM flip event or X activity
+		struct pollfd pfds[2];
+		pfds[0].fd = drmfd;
+		pfds[0].events = POLLIN;
+		pfds[0].revents = 0;
+		pfds[1].fd = ConnectionNumber(xdisp);
+		pfds[1].events = POLLIN;
+		pfds[1].revents = 0;
 
-	
-			// Find DRM video source
-			/*uint32_t fb_id = prepareImage(drmfd, cursor);
-
-			if (fb_id == 0) {
-				MSG("Not found fb_id");
-			}
-			else {
-				//if (dma_buf_fd >= 0)
-				//	close(dma_buf_fd);
-				if (fb)
-					drmModeFreeFB2(fb);
-					
-				fb = drmModeGetFB2(drmfd, fb_id);
-				if (!fb->handles[handle_id]) {
-					MSG("Not permitted to get fb handles. Run either with sudo, or setcap cap_sys_admin+ep %s", argv[0]);
-					
-					if (fb)
-						drmModeFreeFB2(fb);
-					close(drmfd);
-					return 0;
-				}
-
-				drmPrimeHandleToFD(drmfd, fb->handles[handle_id], 0, &dma_buf_fd);
-				
-				eglDestroyImage(edisp, eimg);
-				eimg = eglCreateImage(edisp, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, 0,
-					eimg_attrs);
-				ASSERT(eimg);
-				
-				glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, eimg);
-			}
-			//MSG("%#x", img.fd);*/
-			
-			// rebind texture
-			glBindTexture(GL_TEXTURE_2D, tex);
-			
-			glViewport(0, 0, width, height);
-			glClear(GL_COLOR_BUFFER_BIT);
-
-			glUniform2f(glGetUniformLocation(prog, "res"), width, height);
-			glRects(-1, -1, 1, 1);
-
-			ASSERT(eglSwapBuffers(edisp, esurf));
+		int pret = poll(pfds, 2, 100);
+		if (pret < 0) {
+			if (errno == EINTR)
+				continue;
+			perror("poll");
+			break;
 		}
+
+		if (pret == 0) {
+			// Fallback in case CRTC sequence events are missing:
+			// re-check scanout buffers periodically.
+			check_crtcs(drmfd, crtcs, crtcs_len);
+		}
+
+		if (pfds[0].revents & POLLIN) {
+			drmEventContext ctx = {
+				.version = 4,
+				.sequence_handler = handle_sequence,
+			};
+			if (drmHandleEvent(drmfd, &ctx) != 0)
+				perror("drmHandleEvent");
+		}
+
+		glBindTexture(GL_TEXTURE_2D, g_tex);
+
+		glViewport(0, 0, width, height);
+		glClear(GL_COLOR_BUFFER_BIT);
+
+		glUniform2f(glGetUniformLocation(prog, "res"), (float)width, (float)height);
+		glRects(-1, -1, 1, 1);
+
+		if (!eglSwapBuffers(edisp, esurf))
+			break;
 	}
 
 exit:
-	//if (dma_buf_fd >= 0)
-	//	close(dma_buf_fd);
-	if (fb)
-		drmModeFreeFB2(fb);
+	if (g_eimg != EGL_NO_IMAGE)
+		eglDestroyImage(edisp, g_eimg);
+	close(drmfd);
 	eglMakeCurrent(edisp, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 	eglDestroyContext(edisp, ectx);
-	eglDestroySurface(xdisp, esurf);
+	eglDestroySurface(edisp, esurf);
 	XDestroyWindow(xdisp, xwin);
 	free(vinfo);
 	eglTerminate(edisp);
 	XCloseDisplay(xdisp);
+	return 0;
 }
