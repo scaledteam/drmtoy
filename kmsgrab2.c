@@ -4,7 +4,8 @@
  * sequence events; on every scanout flip, read the CRTC's framebuffer,
  * prime its handles into dma-buf fds and import them as an EGL image.
  *
- * Usage: kmsgrab [/dev/dri/cardN]     (needs sudo or cap_sys_admin)
+ * Usage: kmsgrab [-d device] [-c crtc_id] [-i swap_interval]  (needs sudo
+ * or cap_sys_admin). Defaults: /dev/dri/card0, all CRTCs, swap interval 1.
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -25,9 +26,12 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <getopt.h>
 #include <poll.h>
 
 #define MSG(fmt, ...) printf(fmt "\n", ##__VA_ARGS__)
+
+static int crtc_id = -1; /* -1: all CRTCs */
 
 static EGLDisplay edisp;
 static EGLImageKHR eimg = EGL_NO_IMAGE;
@@ -142,8 +146,32 @@ static void handle_sequence(int fd, uint64_t seq, uint64_t ns, uint64_t data) {
 }
 
 int main(int argc, char **argv) {
-	const char *card = (argc > 1) ? argv[1] : "/dev/dri/card0";
+	const char *card = "/dev/dri/card0";
+	int swap_interval = 1;
 	int width = 1280, height = 720;
+
+	int opt;
+	while ((opt = getopt(argc, argv, "hd:c:i:")) != -1) {
+		switch (opt) {
+		case 'h':
+			MSG("Usage: %s [-d device] [-c crtc_id] [-i swap_interval]\n"
+			    "  -d  DRM device (default /dev/dri/card0)\n"
+			    "  -c  CRTC id (default: all CRTCs)\n"
+			    "  -i  EGL swap interval, vsync pacing (default 1)", argv[0]);
+			return 0;
+		case 'd':
+			card = optarg;
+			break;
+		case 'c':
+			crtc_id = (int)strtol(optarg, NULL, 0);
+			break;
+		case 'i':
+			swap_interval = atoi(optarg);
+			break;
+		default:
+			return 1;
+		}
+	}
 
 	/* --- X11 window + EGL/OpenGL context --- */
 	Display *xdisp = XOpenDisplay(NULL);
@@ -202,6 +230,7 @@ int main(int argc, char **argv) {
 		MSG("Cannot create EGL context/surface");
 		return 1;
 	}
+	eglSwapInterval(edisp, swap_interval);
 
 	image_target = (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)
 		eglGetProcAddress("glEGLImageTargetTexture2DOES");
@@ -240,6 +269,8 @@ int main(int argc, char **argv) {
 		return 1;
 	}
 	for (int i = 0; i < res->count_crtcs; i++) {
+		if (crtc_id != -1 && (int)res->crtcs[i] != crtc_id)
+			continue;
 		if (monitor_crtc(drmfd, res->crtcs[i]) != 0) {
 			drmModeFreeResources(res);
 			close(drmfd);
