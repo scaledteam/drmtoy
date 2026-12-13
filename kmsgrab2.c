@@ -33,6 +33,11 @@
 
 static int crtc_id = -1; /* -1: all CRTCs */
 
+static uint32_t watched[16]; /* monitored CRTC ids */
+static uint32_t last_fb[16]; /* scanout buffer shown per CRTC */
+static int nwatched;
+static int dirty = 1;        /* window content needs a redraw */
+
 static EGLDisplay edisp;
 static EGLImageKHR eimg = EGL_NO_IMAGE;
 static GLuint tex = 1;
@@ -138,10 +143,12 @@ static int monitor_crtc(int fd, uint32_t crtc_id) {
 	return 0;
 }
 
+/* The event only wakes us up and re-arms the sequence. The actual grab is
+ * done in the main loop, right before drawing, so it is always as fresh as
+ * possible and any flips that piled up are coalesced into one import. */
 static void handle_sequence(int fd, uint64_t seq, uint64_t ns, uint64_t data) {
 	(void)seq;
 	(void)ns;
-	update_frame(fd, (uint32_t)data);
 	monitor_crtc(fd, (uint32_t)data);
 }
 
@@ -157,7 +164,7 @@ int main(int argc, char **argv) {
 			MSG("Usage: %s [-d device] [-c crtc_id] [-i swap_interval]\n"
 			    "  -d  DRM device (default /dev/dri/card0)\n"
 			    "  -c  CRTC id (default: all CRTCs)\n"
-			    "  -i  EGL swap interval, vsync pacing (default 1)", argv[0]);
+			    "  -i  EGL swap interval (default 1; 0 = lowest latency)", argv[0]);
 			return 0;
 		case 'd':
 			card = optarg;
@@ -211,7 +218,7 @@ int main(int argc, char **argv) {
 	}
 
 	XSetWindowAttributes wa = {0};
-	wa.event_mask = KeyPressMask | StructureNotifyMask;
+	wa.event_mask = KeyPressMask | StructureNotifyMask | ExposureMask;
 	wa.colormap = XCreateColormap(xdisp, RootWindow(xdisp, vinfo->screen),
 		vinfo->visual, AllocNone);
 	Window win = XCreateWindow(xdisp, RootWindow(xdisp, vinfo->screen),
@@ -268,7 +275,7 @@ int main(int argc, char **argv) {
 		close(drmfd);
 		return 1;
 	}
-	for (int i = 0; i < res->count_crtcs; i++) {
+	for (int i = 0; i < res->count_crtcs && nwatched < 16; i++) {
 		if (crtc_id != -1 && (int)res->crtcs[i] != crtc_id)
 			continue;
 		if (monitor_crtc(drmfd, res->crtcs[i]) != 0) {
@@ -276,7 +283,10 @@ int main(int argc, char **argv) {
 			close(drmfd);
 			return 1;
 		}
+		watched[nwatched] = res->crtcs[i];
+		last_fb[nwatched] = 0;
 		update_frame(drmfd, res->crtcs[i]); /* show current scanout at once */
+		nwatched++;
 	}
 	drmModeFreeResources(res);
 
@@ -288,6 +298,9 @@ int main(int argc, char **argv) {
 			if (e.type == ConfigureNotify) {
 				width = e.xconfigure.width;
 				height = e.xconfigure.height;
+				dirty = 1;
+			} else if (e.type == Expose) {
+				dirty = 1;
 			} else if (e.type == KeyPress) {
 				KeySym ks = XLookupKeysym(&e.xkey, 0);
 				if (ks == XK_Escape || ks == XK_q)
@@ -301,7 +314,10 @@ int main(int argc, char **argv) {
 			{drmfd, POLLIN, 0},
 			{ConnectionNumber(xdisp), POLLIN, 0},
 		};
-		int pret = poll(pfds, 2, -1);
+		/* Short timeout as a safety net: a flip that slipped between
+		 * sequence re-arms (or a CRTC that rejected the queue) is
+		 * still noticed within a few ms. */
+		int pret = poll(pfds, 2, 5);
 		if (pret < 0) {
 			if (errno == EINTR)
 				continue;
@@ -318,6 +334,23 @@ int main(int argc, char **argv) {
 				perror("drmHandleEvent");
 		}
 
+		/* Grab once per wakeup, right before drawing: however many
+		 * events piled up during the previous swap, only the newest
+		 * scanout buffer matters. */
+		for (int i = 0; i < nwatched; i++) {
+			drmModeCrtcPtr c = drmModeGetCrtc(drmfd, watched[i]);
+			if (!c)
+				continue;
+			if (c->buffer_id != last_fb[i]) {
+				last_fb[i] = c->buffer_id;
+				update_frame(drmfd, watched[i]);
+				dirty = 1;
+			}
+			drmModeFreeCrtc(c);
+		}
+
+		if (!dirty)
+			continue;
 		glBindTexture(GL_TEXTURE_2D, tex);
 		glViewport(0, 0, width, height);
 		glClear(GL_COLOR_BUFFER_BIT);
@@ -325,6 +358,7 @@ int main(int argc, char **argv) {
 		glRects(-1, -1, 1, 1);
 		if (!eglSwapBuffers(edisp, surf))
 			break;
+		dirty = 0;
 	}
 
 exit:
