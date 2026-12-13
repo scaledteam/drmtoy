@@ -4,8 +4,11 @@
  * sequence events; on every scanout flip, read the CRTC's framebuffer,
  * prime its handles into dma-buf fds and import them as an EGL image.
  *
- * Usage: kmsgrab [-d device] [-c crtc_id] [-i swap_interval]  (needs sudo
- * or cap_sys_admin). Defaults: /dev/dri/card0, all CRTCs, swap interval 1.
+ * Usage: kmsgrab [-d device] [-c crtc_id] [-i swap_interval] [-w width]
+ *        [-h height]  (needs sudo or cap_sys_admin). Defaults: /dev/dri/card0,
+ *        all CRTCs, swap interval 1, window bounds 1280x720. The captured
+ *        frame's resolution is detected and the window is resized to that
+ *        aspect ratio, fitted inside the -w x -h bounds.
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -37,6 +40,11 @@ static uint32_t watched[16]; /* monitored CRTC ids */
 static uint32_t last_fb[16]; /* scanout buffer shown per CRTC */
 static int nwatched;
 static int dirty = 1;        /* window content needs a redraw */
+
+static Display *xdisp;
+static Window win;
+static int width, height;                 /* current window size */
+static int bound_w = 1280, bound_h = 720; /* max window size (-w/-h) */
 
 static EGLDisplay edisp;
 static EGLImageKHR eimg = EGL_NO_IMAGE;
@@ -71,6 +79,27 @@ static EGLImageKHR create_image(unsigned w, unsigned h, uint32_t fmt,
 	return eglCreateImage(edisp, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, 0, a);
 }
 
+/* Resize the window to the frame's aspect ratio, fitted inside the -w x -h
+ * bounds (the largest such rectangle; it touches one of the bounds). */
+static void fit_window(unsigned fw, unsigned fh) {
+	if (!fw || !fh)
+		return;
+	int nw, nh;
+	if ((long long)bound_w * fh <= (long long)bound_h * fw) {
+		nw = bound_w;
+		nh = (int)((long long)fh * bound_w / fw);
+	} else {
+		nh = bound_h;
+		nw = (int)((long long)fw * bound_h / fh);
+	}
+	if (nw < 1)
+		nw = 1;
+	if (nh < 1)
+		nh = 1;
+	if (nw != width || nh != height)
+		XResizeWindow(xdisp, win, nw, nh);
+}
+
 /* Grab the CRTC's current scanout buffer and show it. */
 static void update_frame(int fd, uint32_t crtc_id) {
 	drmModeCrtcPtr crtc = drmModeGetCrtc(fd, crtc_id);
@@ -98,6 +127,8 @@ static void update_frame(int fd, uint32_t crtc_id) {
 
 	unsigned w = fb->width, h = fb->height;
 	uint32_t fmt = fb->pixel_format;
+
+	fit_window(w, h); /* match the window to the frame's aspect ratio */
 
 	EGLImageKHR img = NULL;
 	if (nplanes > 0)
@@ -152,20 +183,29 @@ static void handle_sequence(int fd, uint64_t seq, uint64_t ns, uint64_t data) {
 	monitor_crtc(fd, (uint32_t)data);
 }
 
+static void usage(const char *prog) {
+	MSG("Usage: %s [-d device] [-c crtc_id] [-i swap_interval] [-w width] [-h height]\n"
+	    "  -d  DRM device (default /dev/dri/card0)\n"
+	    "  -c  CRTC id (default: all CRTCs)\n"
+	    "  -i  EGL swap interval (default 1; 0 = lowest latency)\n"
+	    "  -w  Max window width (default 1280); the frame is scaled to fit\n"
+	    "      inside it, preserving the screen's aspect ratio\n"
+	    "  -h  Max window height (default 720)", prog);
+}
+
 int main(int argc, char **argv) {
 	const char *card = "/dev/dri/card0";
 	int swap_interval = 1;
-	int width = 1280, height = 720;
 
 	int opt;
-	while ((opt = getopt(argc, argv, "hd:c:i:")) != -1) {
+	while ((opt = getopt(argc, argv, "w:h:d:c:i:")) != -1) {
 		switch (opt) {
+		case 'w':
+			bound_w = atoi(optarg);
+			break;
 		case 'h':
-			MSG("Usage: %s [-d device] [-c crtc_id] [-i swap_interval]\n"
-			    "  -d  DRM device (default /dev/dri/card0)\n"
-			    "  -c  CRTC id (default: all CRTCs)\n"
-			    "  -i  EGL swap interval (default 1; 0 = lowest latency)", argv[0]);
-			return 0;
+			bound_h = atoi(optarg);
+			break;
 		case 'd':
 			card = optarg;
 			break;
@@ -176,12 +216,20 @@ int main(int argc, char **argv) {
 			swap_interval = atoi(optarg);
 			break;
 		default:
+			usage(argv[0]);
 			return 1;
 		}
 	}
+	if (bound_w <= 0 || bound_h <= 0) {
+		MSG("-w and -h must be positive");
+		usage(argv[0]);
+		return 1;
+	}
+	width = bound_w;
+	height = bound_h;
 
 	/* --- X11 window + EGL/OpenGL context --- */
-	Display *xdisp = XOpenDisplay(NULL);
+	xdisp = XOpenDisplay(NULL);
 	if (!xdisp) {
 		MSG("Cannot open X display");
 		return 1;
@@ -221,7 +269,7 @@ int main(int argc, char **argv) {
 	wa.event_mask = KeyPressMask | StructureNotifyMask | ExposureMask;
 	wa.colormap = XCreateColormap(xdisp, RootWindow(xdisp, vinfo->screen),
 		vinfo->visual, AllocNone);
-	Window win = XCreateWindow(xdisp, RootWindow(xdisp, vinfo->screen),
+	win = XCreateWindow(xdisp, RootWindow(xdisp, vinfo->screen),
 		0, 0, width, height, 0, vinfo->depth, InputOutput,
 		vinfo->visual, CWEventMask | CWColormap, &wa);
 	XStoreName(xdisp, win, "kmsgrab");
